@@ -38,6 +38,8 @@ model Device {
   mode            String               @default("MANUAL") // MANUAL o AUTO
   lastSeenAt      DateTime?
   firmwareVersion String?
+  bootId          String?
+  sensorStatus    String?
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt
 
@@ -71,10 +73,23 @@ model Telemetry {
   airHumidityPct  Float?   // DHT22 - Humedad ambiental
   soilMoistureRaw Int?     // YL-38 - Valor ADC crudo
   soilMoisturePct Float?   // Humedad de suelo calculada (0-100%)
-  pumpOn          Boolean  // Estado de la bomba (encendida/apagada)
+  pumpOn            Boolean  @default(false) // Estado de la bomba (encendida/apagada)
   fanOn           Boolean  @default(false) // Estado del extractor/ventilador
   rssi            Int?     // Nivel de señal Wi-Fi
-  payloadVersion  Int
+  voltage           Float?   // Voltaje de alimentación (V)
+  currentMa         Float?   // Consumo en miliamperios (mA)
+  powerMw           Float?   // Potencia en miliwatts (mW)
+  freeHeap          Int?     // Memoria RAM libre (bytes)
+  heapFragmentation Int?     // Fragmentación de RAM (%)
+  cpuMhz            Int?     // Frecuencia del procesador (MHz)
+  uptimeSec         Int?     // Tiempo de funcionamiento (segundos)
+  sequence          Int?     // Secuencia del mensaje
+  wifiChannel       Int?     // Canal inalámbrico Wi-Fi / ESP-NOW
+  neighborCount     Int?     // Cantidad de vecinos conocidos
+  forwardedMessages Int?     // Mensajes reenviados
+  sensorStatus      String?  // Estado operacional del sensor
+  bootId            String?  // Identificador de arranque
+  payloadVersion    Int      @default(2)
 
   device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
 

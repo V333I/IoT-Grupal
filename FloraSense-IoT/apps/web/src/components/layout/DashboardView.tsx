@@ -1,18 +1,10 @@
 "use client";
 import { apiFetch } from '../../lib/api';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { Droplets, Thermometer, Wind, Power, ShieldCheck, Radio, Loader2, Eye } from 'lucide-react';
-import { HealthStrip } from '../domain/HealthStrip';
-import { SoilMoistureInstrument } from '../domain/SoilMoistureInstrument';
-import { PumpControl } from '../domain/PumpControl';
-import { FanControl } from '../domain/FanControl';
-import { EnvironmentalReading } from '../domain/EnvironmentalReading';
+import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { Sidebar } from './Sidebar';
-import { TopographicPattern } from '../ui/TopographicPattern';
-import { HistoryChart } from '../charts/HistoryChart';
-import { AirHistoryChart } from '../charts/AirHistoryChart';
 import { LoginView } from './LoginView';
 
 const safeGetItem = (k: string) => {
@@ -27,12 +19,28 @@ const safeSetItem = (k: string, v: string) => {
     if (typeof window !== 'undefined') window.localStorage.setItem(k, v);
   } catch {}
 };
-const isDeviceControllable = (dev: DeviceOverview) =>
-  dev.canControl !== undefined ? dev.canControl : dev.deviceKey.toUpperCase() === 'INVERNADERO_1';
 
-type LastEvent = {
-  startedAt: string;
-  durationSeconds: number | null;
+type DeviceTelemetry = {
+  temperatureC: number | null;
+  airHumidityPct: number | null;
+  soilMoisturePct: number | null;
+  pumpOn: boolean;
+  fanOn: boolean;
+  rssi: number | null;
+  voltage: number | null;
+  currentMa: number | null;
+  powerMw: number | null;
+  freeHeap: number | null;
+  heapFragmentation: number | null;
+  cpuMhz: number | null;
+  uptimeSec: number | null;
+  sequence: number | null;
+  wifiChannel: number | null;
+  neighborCount: number | null;
+  forwardedMessages: number | null;
+  sensorStatus: string | null;
+  bootId: string | null;
+  timestamp: string;
 };
 
 type DeviceOverview = {
@@ -42,20 +50,15 @@ type DeviceOverview = {
   locationLabel?: string | null;
   description?: string | null;
   mac?: string | null;
+  firmwareVersion?: string | null;
+  bootId?: string | null;
+  sensorStatus?: string | null;
   status: 'ONLINE' | 'OFFLINE' | 'UNKNOWN';
   mode: 'AUTO' | 'MANUAL';
   canControl?: boolean;
   lastSeenAt: string | null;
   pendingCommands: number;
-  lastTelemetry: {
-    temperatureC: number | null;
-    airHumidityPct: number | null;
-    soilMoisturePct: number | null;
-    pumpOn: boolean;
-    fanOn: boolean;
-    timestamp: string;
-  } | null;
-  lastEvent: LastEvent | null;
+  lastTelemetry: DeviceTelemetry | null;
 };
 
 type GatewayStatus = {
@@ -67,29 +70,88 @@ type GatewayStatus = {
   encryption: string;
 };
 
-function formatAge(timestamp?: string | null) {
-  if (!timestamp) return 'Sin datos';
-  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(timestamp).getTime()) / 1000));
-  if (diffSec < 60) return `hace ${diffSec} s`;
-  if (diffSec < 3600) return `hace ${Math.floor(diffSec / 60)} min`;
-  return `hace ${Math.floor(diffSec / 3600)} h`;
-}
+const formatDecimalCL = (val: number | null | undefined, decimals = 1): string | null => {
+  if (val === null || val === undefined || Number.isNaN(val)) return null;
+  return val.toFixed(decimals).replace('.', ',');
+};
+
+const formatUptime = (sec: number | null | undefined): string => {
+  if (sec === null || sec === undefined || Number.isNaN(sec) || sec < 0) return '—';
+  const total = Math.floor(sec);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  return `${days}d ${String(hours).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m`;
+};
+
+const formatChileTime = (date: Date): string => {
+  try {
+    return new Intl.DateTimeFormat('es-CL', {
+      timeZone: 'America/Santiago',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toTimeString().slice(0, 8);
+  }
+};
+
+const formatChileDateTime = (iso?: string | null): string => {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  try {
+    const parts = new Intl.DateTimeFormat('es-CL', {
+      timeZone: 'America/Santiago',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(d);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+    return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}:${get('second')}`;
+  } catch {
+    return d.toLocaleString('es-CL');
+  }
+};
+
+const formatAgeShort = (iso?: string | null, nowMs?: number): { label: string; seconds: number | null } => {
+  if (!iso) return { label: '—', seconds: null };
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return { label: '—', seconds: null };
+  const diffSec = Math.max(0, Math.floor(((nowMs ?? Date.now()) - ts) / 1000));
+  if (diffSec < 120) return { label: `${diffSec} s`, seconds: diffSec };
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 120) return { label: `${mins} min`, seconds: diffSec };
+  const hours = Math.floor(mins / 60);
+  return { label: `${hours} h`, seconds: diffSec };
+};
 
 export function DashboardView() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
   const [devices, setDevices] = useState<DeviceOverview[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [togglingPumpId, setTogglingPumpId] = useState<string | null>(null);
-  const [togglingModeId, setTogglingModeId] = useState<string | null>(null);
-  const manualSelectRef = useRef(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<Date>(() => new Date());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
 
   useEffect(() => {
     const isAuth = safeGetItem('fs_auth_token') === 'true';
     setIsAuthenticated(isAuth);
-    const saved = safeGetItem('fs_active_device');
-    if (saved) setSelectedId(saved);
+    try {
+      const savedSearch = window.sessionStorage.getItem('ghSearch') || '';
+      const savedFilter = (window.sessionStorage.getItem('ghFilter') as 'all' | 'online' | 'offline') || 'all';
+      setSearch(savedSearch);
+      setStatusFilter(savedFilter);
+    } catch {}
   }, []);
 
   const handleLogin = () => {
@@ -97,8 +159,9 @@ export function DashboardView() {
     setIsAuthenticated(true);
   };
 
-  const fetchOverview = async () => {
+  const fetchOverview = useCallback(async (manual = false) => {
     if (!isAuthenticated) return;
+    if (manual) setRefreshing(true);
     try {
       const [overviewRes, gwRes] = await Promise.all([
         apiFetch(`/api/devices/overview?_t=${Date.now()}`),
@@ -108,18 +171,8 @@ export function DashboardView() {
       if (overviewRes.ok) {
         const list: DeviceOverview[] = await overviewRes.json();
         setDevices(list);
-
-        if (list.length > 0) {
-          const saved = safeGetItem('fs_active_device');
-          const savedDevice = saved ? list.find((d) => d.id === saved) : undefined;
-          const ownDevice = list.find((d) => isDeviceControllable(d));
-          const nextId = savedDevice ? savedDevice.id : (ownDevice ? ownDevice.id : list[0].id);
-
-          setSelectedId(nextId);
-          if (nextId !== saved) safeSetItem('fs_active_device', nextId);
-        }
+        setLastUpdated(new Date());
       }
-
       if (gwRes.ok) {
         setGatewayStatus(await gwRes.json());
       }
@@ -127,534 +180,450 @@ export function DashboardView() {
       console.error(e);
     } finally {
       setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (isAuthenticated) {
-      fetchOverview();
-      const interval = setInterval(fetchOverview, 2000);
-      return () => clearInterval(interval);
+      if (manual) setRefreshing(false);
     }
   }, [isAuthenticated]);
 
-  const handleSelectDevice = (id: string) => {
-    manualSelectRef.current = true;
-    setSelectedId(id);
-    safeSetItem('fs_active_device', id);
-  };
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    fetchOverview();
+    const poll = setInterval(() => fetchOverview(false), 3000);
+    const clock = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => {
+      clearInterval(poll);
+      clearInterval(clock);
+    };
+  }, [isAuthenticated, fetchOverview]);
 
-  const handleQuickPumpToggle = async (
-    e: React.MouseEvent,
-    device: DeviceOverview,
-  ) => {
-    e.stopPropagation();
-    const action = device.lastTelemetry?.pumpOn ? 'off' : 'on';
-    setTogglingPumpId(device.id);
+  const handleSearchChange = (value: string) => {
+    setSearch(value);
     try {
-      await apiFetch(`/api/devices/${device.id}/pump/${action}`, {
-        method: 'POST',
-      });
-      setTimeout(fetchOverview, 400);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setTogglingPumpId(null);
-    }
+      window.sessionStorage.setItem('ghSearch', value);
+    } catch {}
   };
 
-  const handleToggleMode = async (device: DeviceOverview) => {
-    const nextMode = device.mode === 'AUTO' ? 'MANUAL' : 'AUTO';
-    setTogglingModeId(device.id);
+  const handleFilterChange = (value: 'all' | 'online' | 'offline') => {
+    setStatusFilter(value);
     try {
-      await apiFetch(`/api/devices/${device.id}/mode`, {
-        method: 'PUT',
-        body: JSON.stringify({ mode: nextMode }),
-      });
-      fetchOverview();
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setTogglingModeId(null);
-    }
+      window.sessionStorage.setItem('ghFilter', value);
+    } catch {}
   };
 
-  if (isAuthenticated === null) {
-    return <div className="min-h-screen bg-canvas" />;
-  }
+  const enrichedNodes = useMemo(() => {
+    return devices
+      .filter((dev) => dev.lastTelemetry !== null)
+      .map((dev) => {
+        const tel = dev.lastTelemetry!;
+        const age = formatAgeShort(tel.timestamp || dev.lastSeenAt, nowMs);
+        const isOnline = age.seconds !== null ? age.seconds <= 35 : dev.status === 'ONLINE';
+        return { dev, tel, age, isOnline };
+      });
+  }, [devices, nowMs]);
 
+  const onlineCount = useMemo(
+    () => enrichedNodes.filter((n) => n.isOnline).length,
+    [enrichedNodes],
+  );
+  const offlineCount = enrichedNodes.length - onlineCount;
+
+  const filteredNodes = useMemo(() => {
+    const q = search.toLowerCase().trim();
+    return enrichedNodes.filter(({ dev, isOnline }) => {
+      const haystack = `${dev.deviceKey} ${dev.name} ${dev.mac || ''} ${dev.bootId || ''}`.toLowerCase();
+      const matchesQuery = !q || haystack.includes(q);
+      const matchesStatus =
+        statusFilter === 'all' ||
+        (statusFilter === 'online' && isOnline) ||
+        (statusFilter === 'offline' && !isOnline);
+      return matchesQuery && matchesStatus;
+    });
+  }, [enrichedNodes, search, statusFilter]);
+
+  if (isAuthenticated === null) return null;
   if (!isAuthenticated) {
     return <LoginView onLogin={handleLogin} />;
   }
 
-  if (loading && devices.length === 0) {
-    return (
-      <div className="flex h-screen bg-canvas items-center justify-center">
-        <div className="text-ink-soft animate-pulse font-mono-data tracking-widest uppercase">
-          Cargando instrumentos de los grupos...
-        </div>
-      </div>
-    );
-  }
-
-  if (devices.length === 0) {
-    return (
-      <div className="flex h-screen bg-canvas items-center justify-center">
-        <div className="text-center">
-          <h2 className="font-display text-4xl mb-4 text-ink">Aún no hay grupos conectados</h2>
-          <p className="text-ink-soft">
-            Inicia el Gateway Raspberry Pi 5 o registra un nodo ESP8266 para comenzar a recibir datos.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  const data = devices.find((d) => d.id === selectedId) || devices[0];
-  const { lastTelemetry, lastEvent } = data;
-  const lastReadingText = formatAge(lastTelemetry?.timestamp);
-
-  let soilStatus: 'SECO' | 'OPTIMO' | 'SATURADO' | 'OFFLINE' = 'OFFLINE';
-  if (lastTelemetry && lastTelemetry.soilMoisturePct !== null) {
-    if (lastTelemetry.soilMoisturePct < 40) soilStatus = 'SECO';
-    else if (lastTelemetry.soilMoisturePct > 70) soilStatus = 'SATURADO';
-    else soilStatus = 'OPTIMO';
-  }
-
-  const isCritical =
-    lastTelemetry && lastTelemetry.soilMoisturePct !== null && lastTelemetry.soilMoisturePct >= 100;
-
-  let lastCycleText = 'Nunca';
-  if (lastEvent) {
-    const dt = new Date(lastEvent.startedAt);
-    const timeStr = dt.toLocaleTimeString('es-CL', {
-      timeZone: 'America/Santiago',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    lastCycleText = lastEvent.durationSeconds
-      ? `${timeStr} • ${lastEvent.durationSeconds}s`
-      : `${timeStr} • En curso...`;
-  }
-
   return (
-    <div className="flex h-screen bg-canvas overflow-hidden">
+    <div className="flex h-screen bg-[#f3f6f5] text-[#172c29] overflow-hidden font-sans">
       <Sidebar />
 
-      <div className="flex-1 flex flex-col h-full relative overflow-y-auto">
-        <TopographicPattern />
-
-        <HealthStrip
-          deviceId={
-            data.mac ? `${data.deviceKey} • MAC ${data.mac}` : `${data.deviceKey} (${data.id.substring(0, 6)})`
-          }
-          status={data.status === 'ONLINE' ? 'ONLINE' : 'OFFLINE'}
-          lastReading={lastReadingText}
-          pumpStatus={lastTelemetry?.pumpOn ? 'ON' : 'OFF'}
-        />
-
-        <main className="flex-1 p-6 md:p-10 lg:p-14 max-w-[1400px] mx-auto w-full relative z-10">
-          {/* --- SECCIÓN MULTI-GRUPO: TODOS LOS GRUPOS SIMULTÁNEOS --- */}
-          <section className="mb-12">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
-              <div>
-                <h2 className="font-display text-3xl md:text-4xl text-ink">
-                  Monitorización Multi-Grupo ({devices.length})
-                </h2>
-                <p className="text-sm text-ink-soft mt-1">
-                  Datos en vivo desde la malla ESP8266 (Canal 6) → Concentrador → Raspberry Pi 5 → AWS
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-2 px-3.5 py-2 rounded-full border border-line bg-canvas-elevated text-xs font-mono-data">
-                  <Radio
-                    className={`w-3.5 h-3.5 ${
-                      gatewayStatus?.connected ? 'text-moss animate-pulse' : 'text-ink-soft'
-                    }`}
-                  />
-                  <span className="text-ink font-semibold">
-                    RPi 5 Gateway: {gatewayStatus?.connected ? 'CONECTADO' : 'EN ESPERA'}
-                  </span>
-                  {gatewayStatus?.lastSyncAt && (
-                    <span className="text-ink-soft">• {formatAge(gatewayStatus.lastSyncAt)}</span>
-                  )}
-                </div>
-                <div
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-moss/30 bg-moss/10 text-moss text-xs font-mono-data"
-                  title={gatewayStatus?.encryption || 'RSA-OAEP + AES-256-CBC'}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>RSA + AES-256 ({gatewayStatus?.totalEncryptedSyncs ?? 0})</span>
-                </div>
-              </div>
+      <div className="flex-1 flex flex-col h-full overflow-y-auto">
+        {/* Header estilo Cuarta Entrega */}
+        <header className="bg-[#123b34] text-white px-6 py-7 flex flex-wrap items-center justify-between gap-4">
+          <div className="max-w-[1400px] mx-auto w-full flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h1 className="text-[25px] font-bold tracking-tight m-0 mb-1.5 leading-tight">
+                CUARTA ENTREGA PROYECTO INVERNADEROS
+              </h1>
+              <p className="text-[1.1rem] font-bold text-[#b8d7cf] m-0">
+                SEGURIDAD IOT - CIBERSEGURIDAD
+              </p>
+              <p className="text-sm text-[#b8d7cf] m-0 mt-1">
+                Telemetría por invernadero | ESP-NOW → NodeMCU Coordinador → AWS API
+              </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {devices.map((dev) => {
-                const isSelected = dev.id === data.id;
-                const tel = dev.lastTelemetry;
-                const soilPct = tel?.soilMoisturePct ?? 0;
-                const pumpOn = Boolean(tel?.pumpOn);
-                const isToggling = togglingPumpId === dev.id;
-                const controllable = isDeviceControllable(dev);
+            <Link
+              href="/encryption"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-mono text-[#e1f5e9] transition-colors"
+            >
+              <ShieldCheck className="w-4 h-4 text-[#4ade80]" />
+              <span>
+                Cifrado E2E ({gatewayStatus?.totalEncryptedSyncs ?? 0} syncs)
+              </span>
+            </Link>
+          </div>
+        </header>
+
+        <main className="max-w-[1400px] w-full mx-auto p-6 flex-1">
+          {/* Resumen de 4 tarjetas */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
+            <div className="bg-white border border-[#dce5e0] rounded-[14px] p-[18px] flex items-center gap-3.5">
+              <span className="grid place-items-center w-[42px] h-[42px] rounded-[11px] bg-[#edf5f1] text-[#226b55] shrink-0">
+                <svg className="w-[25px] h-[25px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="9" y="2" width="6" height="6" rx="1" />
+                  <rect x="2" y="16" width="6" height="6" rx="1" />
+                  <rect x="16" y="16" width="6" height="6" rx="1" />
+                  <path d="M12 8v4M5 16v-4h14v4" />
+                </svg>
+              </span>
+              <section>
+                <small className="text-[#62766f] text-xs block">Invernaderos detectados</small>
+                <strong className="block text-[30px] leading-tight mt-1 tabular-nums text-[#172c29]">
+                  {enrichedNodes.length}
+                </strong>
+              </section>
+            </div>
+
+            <div className="bg-white border border-[#dce5e0] rounded-[14px] p-[18px] flex items-center gap-3.5">
+              <span className="grid place-items-center w-[42px] h-[42px] rounded-[11px] bg-[#e4f5ea] text-[#137447] shrink-0">
+                <svg className="w-[25px] h-[25px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="m8 12 3 3 5-6" />
+                </svg>
+              </span>
+              <section>
+                <small className="text-[#62766f] text-xs block">En línea</small>
+                <strong className="block text-[30px] leading-tight mt-1 tabular-nums text-[#168052]">
+                  {onlineCount}
+                </strong>
+              </section>
+            </div>
+
+            <div className="bg-white border border-[#dce5e0] rounded-[14px] p-[18px] flex items-center gap-3.5">
+              <span className="grid place-items-center w-[42px] h-[42px] rounded-[11px] bg-[#fbe9e7] text-[#b42318] shrink-0">
+                <svg className="w-[25px] h-[25px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="m9 9 6 6m0-6-6 6" />
+                </svg>
+              </span>
+              <section>
+                <small className="text-[#62766f] text-xs block">Sin comunicación</small>
+                <strong className="block text-[30px] leading-tight mt-1 tabular-nums text-[#b54d3c]">
+                  {offlineCount}
+                </strong>
+              </section>
+            </div>
+
+            <div className="bg-white border border-[#dce5e0] rounded-[14px] p-[18px] flex items-center gap-3.5">
+              <span className="grid place-items-center w-[42px] h-[42px] rounded-[11px] bg-[#e9eff9] text-[#315c9d] shrink-0">
+                <svg className="w-[25px] h-[25px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </svg>
+              </span>
+              <section>
+                <small className="text-[#62766f] text-xs block">Última actualización (Chile)</small>
+                <strong className="block text-[23px] leading-tight mt-1.5 tabular-nums text-[#172c29]">
+                  {formatChileTime(lastUpdated)}
+                </strong>
+              </section>
+            </div>
+          </div>
+
+          {/* Barra de herramientas */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 mb-4">
+            <h2 className="m-0 text-[19px] font-bold text-[#172c29]">
+              Invernaderos registrados
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={search}
+                onChange={(e) => handleSearchChange(e.target.value)}
+                placeholder="Buscar nombre, número o MAC"
+                aria-label="Buscar invernadero"
+                className="border border-[#cad8d1] bg-white rounded-lg px-3 py-2 text-sm text-[#183b31] min-w-[220px] focus:outline-none focus:border-[#26936b]"
+              />
+              <select
+                value={statusFilter}
+                onChange={(e) => handleFilterChange(e.target.value as 'all' | 'online' | 'offline')}
+                aria-label="Estado"
+                className="border border-[#cad8d1] bg-white rounded-lg px-3 py-2 text-sm text-[#183b31] focus:outline-none focus:border-[#26936b]"
+              >
+                <option value="all">Todos</option>
+                <option value="online">En línea</option>
+                <option value="offline">Sin comunicación</option>
+              </select>
+              <button
+                onClick={() => fetchOverview(true)}
+                disabled={refreshing}
+                className="border border-[#cad8d1] bg-white hover:bg-[#edf5f1] rounded-lg px-3.5 py-2 text-sm text-[#183b31] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                Actualizar
+              </button>
+            </div>
+          </div>
+
+          {/* Grid de tarjetas por invernadero */}
+          {loading ? (
+            <div className="p-6 bg-white border border-[#dce5e0] rounded-xl text-[#62766f]">
+              Cargando telemetría de invernaderos...
+            </div>
+          ) : filteredNodes.length === 0 ? (
+            <div className="p-6 bg-white border border-[#dce5e0] rounded-xl text-[#62766f]">
+              {enrichedNodes.length === 0
+                ? 'Aún no hay invernaderos con telemetría almacenada. Enciende tu NodeMCU Coordinador para empezar a recibir datos.'
+                : 'No hay coincidencias con el filtro.'}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-[18px]">
+              {filteredNodes.map(({ dev, tel, age, isOnline }) => {
+                const tempStr = formatDecimalCL(tel.temperatureC, 1);
+                const humStr = formatDecimalCL(tel.airHumidityPct, 1);
+                const currentStr = formatDecimalCL(tel.currentMa, 1);
+                const powerStr = formatDecimalCL(tel.powerMw, 1);
+                const ramKiB = tel.freeHeap !== null && tel.freeHeap !== undefined
+                  ? formatDecimalCL(tel.freeHeap / 1024, 1)
+                  : null;
+                const voltStr = formatDecimalCL(tel.voltage, 2);
+                const sensorState = tel.sensorStatus || dev.sensorStatus || 'Operativo';
+                const bootId = tel.bootId || dev.bootId || '—';
+                const firmware = dev.firmwareVersion || '—';
 
                 return (
-                  <div
+                  <article
                     key={dev.id}
-                    onClick={() => handleSelectDevice(dev.id)}
-                    className={`cursor-pointer rounded-[28px] p-6 border transition-all bg-canvas-elevated shadow-sm flex flex-col justify-between gap-5 ${
-                      isSelected
-                        ? 'border-water ring-2 ring-water/25 shadow-md'
-                        : 'border-line hover:border-ink-soft/40'
+                    className={`bg-white border border-[#dce5e0] rounded-[14px] p-[18px] flex flex-col overflow-hidden border-t-4 ${
+                      isOnline ? 'border-t-[#26936b]' : 'border-t-[#c35645]'
                     }`}
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2 mb-3">
+                    {/* Cabecera del nodo */}
+                    <div className="flex justify-between items-start gap-3 flex-wrap">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`grid place-items-center w-[42px] h-[42px] rounded-[11px] shrink-0 ${
+                            isOnline
+                              ? 'bg-[#edf5f1] text-[#226b55]'
+                              : 'bg-[#fbe9e7] text-[#b42318]'
+                          }`}
+                        >
+                          <svg className="w-[25px] h-[25px]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M3 21V9l9-6 9 6v12H3Z M12 21v-9 M12 16c-5 0-6-4-6-4 4-1 6 1 6 4Zm0-2c0-4 4-6 6-5 0 3-2 5-6 5Z" />
+                          </svg>
+                        </span>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                                dev.status === 'ONLINE' ? 'bg-moss animate-pulse' : 'bg-warning'
-                              }`}
-                            />
-                            <h3 className="font-display text-2xl text-ink truncate">{dev.name}</h3>
-                          </div>
-                          <div className="text-[11px] font-mono-data text-ink-soft mt-1 uppercase tracking-wider flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span>{dev.deviceKey}</span>
-                            {dev.mac && (
-                              <>
-                                <span>•</span>
-                                <span className="text-water font-semibold">MAC: {dev.mac}</span>
-                              </>
-                            )}
-                            <span>•</span>
-                            <span>{formatAge(tel?.timestamp)}</span>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-col items-end gap-1 shrink-0">
-                          <span
-                            className={`text-[10px] font-mono-data px-2.5 py-0.5 rounded-full uppercase font-bold ${
-                              !controllable
-                                ? 'bg-line text-ink-soft'
-                                : dev.mode === 'AUTO'
-                                  ? 'bg-moss/15 text-moss'
-                                  : 'bg-line text-ink-soft'
-                            }`}
-                          >
-                            {controllable ? dev.mode : 'SOLO LECTURA'}
-                          </span>
-                          {isSelected && (
-                            <span className="text-[10px] font-bold uppercase tracking-widest text-water">
-                              Seleccionado
-                            </span>
-                          )}
+                          <small className="text-[#62766f] text-xs block uppercase tracking-wide">
+                            NODO {dev.deviceKey}
+                          </small>
+                          <h2 className="my-0.5 text-[21px] font-bold text-[#172c29] leading-snug truncate">
+                            {dev.name}
+                          </h2>
+                          <small className="text-[#62766f] text-xs block font-mono">
+                            MAC: {dev.mac || '—'}
+                          </small>
                         </div>
                       </div>
 
-                      {/* Humedad de Tierra */}
-                      <div className="mt-4">
-                        <div className="flex justify-between items-baseline text-xs mb-1.5">
-                          <span className="uppercase tracking-widest font-bold text-ink-soft">
-                            Humedad Tierra
-                          </span>
-                          <span className="font-mono-data text-lg font-bold text-ink">
-                            {tel?.soilMoisturePct !== null && tel?.soilMoisturePct !== undefined
-                              ? `${tel.soilMoisturePct.toFixed(1)}%`
-                              : '--'}
-                          </span>
-                        </div>
-                        <div className="w-full h-2.5 rounded-full bg-line overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${
-                              soilPct < 40
-                                ? 'bg-warning'
-                                : soilPct > 70
-                                  ? 'bg-water'
-                                  : 'bg-moss'
-                            }`}
-                            style={{ width: `${Math.min(100, Math.max(0, soilPct))}%` }}
-                          />
-                        </div>
+                      <span
+                        className={`text-xs font-bold px-2.5 py-1.5 rounded-full whitespace-nowrap ${
+                          isOnline
+                            ? 'bg-[#e1f5e9] text-[#14643e]'
+                            : 'bg-[#fbe8e4] text-[#a33f30]'
+                        }`}
+                      >
+                        {isOnline ? '● En línea' : '● Sin comunicación'}
+                      </span>
+                    </div>
+
+                    {!isOnline && (
+                      <p className="text-[#62766f] text-sm mt-3 mb-0">
+                        Últimas mediciones conocidas (no actuales).
+                      </p>
+                    )}
+
+                    {/* 8 Métricas principales centradas */}
+                    <div className="grid grid-cols-2 gap-[9px] my-[18px]">
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">🌡 Temperatura</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {tempStr ? (
+                            <>
+                              {tempStr} <small className="text-xs font-normal text-[#62766f]">°C</small>
+                            </>
+                          ) : '—'}
+                        </b>
                       </div>
 
-                      {/* Temperatura y Humedad Aire */}
-                      <div className="grid grid-cols-3 gap-2 mt-4 pt-4 border-t border-line/70 text-center">
-                        <div className="bg-canvas rounded-2xl p-2.5">
-                          <div className="flex items-center justify-center gap-1 text-[10px] text-ink-soft uppercase font-bold">
-                            <Thermometer className="w-3 h-3 text-warning" /> Temp
-                          </div>
-                          <div className="font-mono-data text-sm font-bold text-ink mt-0.5">
-                            {tel?.temperatureC !== null && tel?.temperatureC !== undefined
-                              ? `${tel.temperatureC.toFixed(1)}°C`
-                              : '--'}
-                          </div>
-                        </div>
-                        <div className="bg-canvas rounded-2xl p-2.5">
-                          <div className="flex items-center justify-center gap-1 text-[10px] text-ink-soft uppercase font-bold">
-                            <Wind className="w-3 h-3 text-moss" /> Aire
-                          </div>
-                          <div className="font-mono-data text-sm font-bold text-ink mt-0.5">
-                            {tel?.airHumidityPct !== null && tel?.airHumidityPct !== undefined
-                              ? `${tel.airHumidityPct.toFixed(0)}%`
-                              : '--'}
-                          </div>
-                        </div>
-                        <div className="bg-canvas rounded-2xl p-2.5">
-                          <div className="flex items-center justify-center gap-1 text-[10px] text-ink-soft uppercase font-bold">
-                            <Droplets className="w-3 h-3 text-water" /> Bomba
-                          </div>
-                          <div
-                            className={`font-mono-data text-sm font-bold mt-0.5 ${
-                              pumpOn ? 'text-water' : 'text-ink-soft'
-                            }`}
-                          >
-                            {pumpOn ? 'ON' : 'OFF'}
-                          </div>
-                        </div>
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">💧 Humedad</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {humStr ? (
+                            <>
+                              {humStr} <small className="text-xs font-normal text-[#62766f]">%</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">⚡ Corriente</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {currentStr ? (
+                            <>
+                              {currentStr} <small className="text-xs font-normal text-[#62766f]">mA</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">↯ Potencia</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {powerStr ? (
+                            <>
+                              {powerStr} <small className="text-xs font-normal text-[#62766f]">mW</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">▣ RAM disponible</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {ramKiB ? (
+                            <>
+                              {ramKiB} <small className="text-xs font-normal text-[#62766f]">KiB</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">◉ RSSI gateway</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {tel.rssi !== null && tel.rssi !== undefined ? (
+                            <>
+                              {tel.rssi} <small className="text-xs font-normal text-[#62766f]">dBm</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">▦ Procesador</span>
+                        <b className="block text-[23px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {tel.cpuMhz !== null && tel.cpuMhz !== undefined ? (
+                            <>
+                              {tel.cpuMhz} <small className="text-xs font-normal text-[#62766f]">MHz</small>
+                            </>
+                          ) : '—'}
+                        </b>
+                      </div>
+
+                      <div className="border border-[#e1e8e4] rounded-[10px] p-3 min-h-[94px] flex flex-col items-center justify-center text-center">
+                        <span className="text-[#62766f] text-xs w-full">◷ Uptime</span>
+                        <b className="block text-[21px] mt-1.5 tabular-nums w-full text-[#172c29]">
+                          {formatUptime(tel.uptimeSec)}
+                        </b>
                       </div>
                     </div>
 
-                    {/* Control bidireccional rápido solo para nodos propios */}
-                    {controllable ? (
-                      <button
-                        onClick={(e) => handleQuickPumpToggle(e, dev)}
-                        disabled={isToggling}
-                        className={`w-full py-2.5 px-4 rounded-xl text-xs font-bold uppercase tracking-widest flex items-center justify-center gap-2 transition-colors ${
-                          pumpOn
-                            ? 'bg-warning/15 text-warning hover:bg-warning/25'
-                            : 'bg-water text-canvas hover:bg-water-soft'
-                        }`}
-                      >
-                        {isToggling ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Power className="w-3.5 h-3.5" />
-                        )}
-                        {pumpOn ? 'Apagar Bomba' : 'Encender Bomba'}
-                        {dev.pendingCommands > 0 && (
-                          <span className="ml-1 text-[10px] opacity-80">
-                            ({dev.pendingCommands} env.)
-                          </span>
-                        )}
-                      </button>
-                    ) : (
-                      <div className="w-full py-2.5 px-4 rounded-xl bg-line/40 border border-line text-ink-soft text-[11px] font-mono-data uppercase tracking-wider flex items-center justify-center gap-2">
-                        <Eye className="w-3.5 h-3.5" />
-                        Solo lectura • Grupo externo
+                    {/* Detalles técnicos (incluye todos los campos restantes de la infografía) */}
+                    <div className="grid grid-cols-2 gap-2 text-xs border-t border-[#e1e8e4] pt-3 mb-[18px] text-center">
+                      <div className="text-[#62766f]">
+                        Voltaje
+                        <b className="block mt-0.5 text-[#172c29]">{voltStr ? `${voltStr} V` : '—'}</b>
                       </div>
-                    )}
-                  </div>
+                      <div className="text-[#62766f]">
+                        Canal Wi-Fi
+                        <b className="block mt-0.5 text-[#172c29]">
+                          {tel.wifiChannel !== null && tel.wifiChannel !== undefined ? tel.wifiChannel : '—'}
+                        </b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Estado sensor
+                        <b className="block mt-0.5 text-[#172c29]">{sensorState}</b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Fragmentación RAM
+                        <b className="block mt-0.5 text-[#172c29]">
+                          {tel.heapFragmentation !== null && tel.heapFragmentation !== undefined
+                            ? `${tel.heapFragmentation} %`
+                            : '—'}
+                        </b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Última comunicación
+                        <b className="block mt-0.5 text-[#172c29] tabular-nums">
+                          {formatChileDateTime(tel.timestamp || dev.lastSeenAt)}
+                        </b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Antigüedad del dato
+                        <b className="block mt-0.5 text-[#172c29] tabular-nums">{age.label}</b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Firmware
+                        <b className="block mt-0.5 text-[#172c29] font-mono truncate">{firmware}</b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Boot ID
+                        <b className="block mt-0.5 text-[#172c29] font-mono truncate">{bootId}</b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Secuencia / Vecinos
+                        <b className="block mt-0.5 text-[#172c29] tabular-nums">
+                          #{tel.sequence ?? '—'} · {tel.neighborCount ?? '—'} vec.
+                        </b>
+                      </div>
+                      <div className="text-[#62766f]">
+                        Reenviados
+                        <b className="block mt-0.5 text-[#172c29] tabular-nums">
+                          {tel.forwardedMessages ?? '—'}
+                        </b>
+                      </div>
+                    </div>
+
+                    {/* Banda inferior de estado */}
+                    <div
+                      className={`mt-auto -mx-[18px] -mb-[18px] py-[15px] px-2.5 text-white flex items-center justify-center gap-2 text-[13px] font-bold tracking-[0.3px] text-center ${
+                        isOnline ? 'bg-[#137447]' : 'bg-[#b42318]'
+                      }`}
+                    >
+                      {isOnline ? (
+                        <svg className="w-[22px] h-[22px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="9" />
+                          <path d="m8 12 3 3 5-6" />
+                        </svg>
+                      ) : (
+                        <svg className="w-[22px] h-[22px] shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="9" />
+                          <path d="m9 9 6 6m0-6-6 6" />
+                        </svg>
+                      )}
+                      <span>{isOnline ? 'ACTIVO · RECIBIENDO TELEMETRÍA' : 'SIN COMUNICACIÓN'}</span>
+                    </div>
+                  </article>
                 );
               })}
             </div>
-          </section>
+          )}
 
-          {/* --- DETALLE DEL GRUPO SELECCIONADO --- */}
-          <header className="mb-10 flex flex-col md:flex-row md:items-end justify-between gap-4 pt-6 border-t border-line">
-            <div>
-              <div className="text-xs font-bold uppercase tracking-widest text-water mb-1">
-                Detalle del Nodo Seleccionado • {data.deviceKey}
-                {data.mac ? ` • MAC ${data.mac}` : ''}
-              </div>
-              <h1 className="font-display text-5xl text-ink mb-2">{data.name}</h1>
-              <div className="flex flex-wrap items-center gap-3 text-ink-soft text-sm font-mono-data uppercase tracking-wider">
-                {isDeviceControllable(data) ? (
-                  <button
-                    onClick={() => handleToggleMode(data)}
-                    disabled={togglingModeId === data.id}
-                    className={`px-3 py-1 rounded-full text-xs font-bold transition-colors ${
-                      data.mode === 'AUTO'
-                        ? 'bg-moss/15 text-moss hover:bg-moss/25'
-                        : 'bg-line text-ink hover:bg-line/80'
-                    }`}
-                    title="Haz clic para alternar entre modo AUTO y MANUAL"
-                  >
-                    Modo {data.mode} (cambiar)
-                  </button>
-                ) : (
-                  <span className="px-3 py-1 rounded-full text-xs font-bold bg-line text-ink-soft inline-flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5" />
-                    Solo lectura • Grupo externo
-                  </span>
-                )}
-                <span>•</span>
-                <span>Sync: {lastReadingText}</span>
-              </div>
-            </div>
-            <div className="text-right hidden md:block">
-              <div className="text-3xl font-display text-ink">Hoy</div>
-              <div className="text-sm text-ink-soft">Riego Inteligente</div>
-            </div>
-          </header>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 mb-8">
-            {/* --- FILA 1: SUELO Y RIEGO --- */}
-            <div className="col-span-1 lg:col-span-8 flex flex-col">
-              <div className="border border-line rounded-[32px] p-8 lg:p-12 bg-canvas-elevated shadow-sm relative overflow-hidden h-full flex flex-col">
-                <div className="absolute top-0 left-0 right-0 h-1/2 bg-gradient-to-b from-moss/5 to-transparent pointer-events-none" />
-                <div className="relative z-10 flex justify-between items-start mb-12">
-                  <h2 className="font-display text-4xl text-ink">Estado del suelo</h2>
-                  <div className="text-right">
-                    <div className="text-xs text-ink-soft uppercase tracking-widest font-bold mb-1">
-                      Tendencia
-                    </div>
-                    <div className="font-mono-data text-moss font-medium">Estable</div>
-                  </div>
-                </div>
-
-                <div className="mb-12 relative z-10">
-                  {lastTelemetry && lastTelemetry.soilMoisturePct !== null ? (
-                    <div className="w-full">
-                      <SoilMoistureInstrument
-                        valuePct={lastTelemetry.soilMoisturePct}
-                        status={soilStatus}
-                      />
-                    </div>
-                  ) : (
-                    <div className="py-8 text-center text-ink-soft">Esperando lectura...</div>
-                  )}
-                </div>
-
-                <div className="flex-grow min-h-[200px] relative z-10 flex flex-col">
-                  <div className="flex justify-between items-center mb-6">
-                    <h3 className="text-sm font-bold uppercase tracking-widest text-ink-soft">
-                      Historial de Humedad
-                    </h3>
-                    <Link href="/history">
-                      <button className="text-xs font-bold uppercase tracking-widest text-water hover:text-water-soft transition-colors">
-                        Ver reporte
-                      </button>
-                    </Link>
-                  </div>
-                  <div className="flex-grow">
-                    <HistoryChart
-                      currentMoisture={lastTelemetry?.soilMoisturePct ?? undefined}
-                      deviceId={data.id}
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="col-span-1 lg:col-span-4 flex flex-col gap-8">
-              <PumpControl
-                deviceId={data.id}
-                pumpOn={lastTelemetry?.pumpOn || false}
-                lastCycle={lastCycleText}
-                onRefresh={fetchOverview}
-                readOnly={!isDeviceControllable(data)}
-              />
-
-              <div
-                className={`border rounded-[32px] p-8 relative overflow-hidden transition-colors duration-500 flex-grow ${
-                  isCritical
-                    ? 'bg-warning border-warning text-canvas'
-                    : 'bg-ink border-line text-canvas'
-                }`}
-              >
-                <TopographicPattern className="opacity-10 text-moss-bright" />
-                <div className="relative z-10">
-                  <h3
-                    className={`text-xs font-bold tracking-widest uppercase mb-4 ${
-                      isCritical ? 'text-canvas/80' : 'text-moss-bright'
-                    }`}
-                  >
-                    Análisis Automático
-                  </h3>
-                  <p className="font-display text-2xl leading-snug">
-                    {isCritical
-                      ? '"Los niveles muy altos de humedad pueden ser dañinos. Se ha forzado el apagado por seguridad."'
-                      : lastTelemetry &&
-                          lastTelemetry.soilMoisturePct !== null &&
-                          lastTelemetry.soilMoisturePct < 40
-                        ? '"Nivel de humedad crítico. Requiere ciclo de riego pronto."'
-                        : '"El suelo se mantiene dentro del rango objetivo. No se requiere riego inmediato."'}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* --- FILA 2: CLIMA Y VENTILACION --- */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-            <div className="col-span-1 lg:col-span-8 flex flex-col">
-              <div className="border border-line rounded-[32px] p-8 bg-canvas-elevated shadow-sm h-full flex flex-col">
-                <div className="flex justify-between items-center mb-6">
-                  <h3 className="font-display text-3xl text-ink">Historial de Humedad de Aire</h3>
-                  <Link href="/history">
-                    <button className="text-xs font-bold uppercase tracking-widest text-water hover:text-water-soft transition-colors">
-                      Ver reporte
-                    </button>
-                  </Link>
-                </div>
-                <div className="flex-grow min-h-[300px]">
-                  <AirHistoryChart
-                    currentHumidity={lastTelemetry?.airHumidityPct ?? undefined}
-                    deviceId={data.id}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="col-span-1 lg:col-span-4 flex flex-col gap-8">
-              <EnvironmentalReading
-                temp={lastTelemetry?.temperatureC || 0}
-                humidity={lastTelemetry?.airHumidityPct || 0}
-                trendText="El ambiente se mantiene estable. Última variación registrada hace unos instantes."
-              />
-
-              <FanControl
-                deviceId={data.id}
-                fanOn={lastTelemetry?.fanOn || false}
-                lastCycle="Nunca"
-                onRefresh={fetchOverview}
-                readOnly={!isDeviceControllable(data)}
-              />
-
-              <div
-                className={`border rounded-[32px] p-8 relative overflow-hidden transition-colors duration-500 flex-grow ${
-                  lastTelemetry &&
-                  lastTelemetry.temperatureC !== null &&
-                  lastTelemetry.temperatureC > 28
-                    ? 'bg-warning border-warning text-canvas'
-                    : lastTelemetry &&
-                        lastTelemetry.temperatureC !== null &&
-                        lastTelemetry.temperatureC < 15
-                      ? 'bg-water border-water text-canvas'
-                      : 'bg-ink border-line text-canvas'
-                }`}
-              >
-                <TopographicPattern className="opacity-10 text-moss-bright" />
-                <div className="relative z-10">
-                  <h3
-                    className={`text-xs font-bold tracking-widest uppercase mb-4 ${
-                      lastTelemetry &&
-                      lastTelemetry.temperatureC !== null &&
-                      (lastTelemetry.temperatureC > 28 || lastTelemetry.temperatureC < 15)
-                        ? 'text-canvas/80'
-                        : 'text-moss-bright'
-                    }`}
-                  >
-                    Análisis Climático
-                  </h3>
-                  <p className="font-display text-2xl leading-snug">
-                    {lastTelemetry &&
-                    lastTelemetry.temperatureC !== null &&
-                    lastTelemetry.temperatureC > 28
-                      ? '"Temperatura elevada. Se recomienda encender la extracción para disipar el calor."'
-                      : lastTelemetry &&
-                          lastTelemetry.temperatureC !== null &&
-                          lastTelemetry.temperatureC < 15
-                        ? '"Temperatura baja. El metabolismo y desarrollo de la planta podría ralentizarse."'
-                        : '"Clima en rango óptimo para el desarrollo vegetativo. No se requiere acción."'}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </div>
+          <footer className="mt-6 text-xs text-[#62766f]">
+            En línea: última recepción ≤ 35 s. RSSI corresponde al enlace Wi-Fi del concentrador con el router, no al enlace ESP-NOW. — indica dato no disponible. Solo se muestran nodos con telemetría almacenada.
+          </footer>
         </main>
       </div>
     </div>

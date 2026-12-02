@@ -1,4 +1,4 @@
-const DEFAULT_OWN_DEVICE_KEYS = ['INVERNADERO_1'];
+const DEFAULT_OWN_DEVICE_KEYS = ['INVERNADERO_1', 'GH-001'];
 
 /**
  * Determines whether a registered device belongs to the local owner and may receive actuator commands.

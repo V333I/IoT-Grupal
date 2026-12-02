@@ -51,7 +51,7 @@ export class AppService {
         ]);
 
         const isOnline =
-          device.lastSeenAt !== null && now - device.lastSeenAt.getTime() < 30000;
+          device.lastSeenAt !== null && now - device.lastSeenAt.getTime() <= 35000;
 
         const macMatch = device.description?.match(/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/);
 
@@ -67,6 +67,8 @@ export class AppService {
           canControl: isControllableDevice(device.deviceKey),
           lastSeenAt: device.lastSeenAt,
           firmwareVersion: device.firmwareVersion,
+          bootId: device.bootId,
+          sensorStatus: device.sensorStatus,
           pendingCommands,
           lastTelemetry: lastTelemetry
             ? {
