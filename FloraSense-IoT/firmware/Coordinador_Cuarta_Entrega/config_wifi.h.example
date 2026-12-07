@@ -1,0 +1,29 @@
+#pragma once
+
+// ============================================================================
+// PLANTILLA DE CONFIGURACION LOCAL (renombrar a config_wifi.h antes de compilar)
+// NO subir config_wifi.h con credenciales reales a GitHub (esta en .gitignore)
+// ============================================================================
+#define WIFI_SSID             "TU_WIFI_O_HOTSPOT_2_4GHZ"
+#define WIFI_PASS             "TU_CLAVE_WIFI"
+
+// Canal ESP-NOW objetivo y MAC del nodo del grupo pareja
+#define CANAL_ESPNOW_OBJETIVO 1
+#define PEER_MAC_COMPANERO    { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF }
+
+// Endpoint directo de tu backend en AWS EC2 (sin Raspberry Pi)
+#define AWS_SYNC_URL          "http://TU_IP_PUBLICA_EC2:3001/api/gateway/sync"
+#define GATEWAY_SECRET        "TU_GATEWAY_SECRET"
+
+// Identidad de tu invernadero en el dashboard de la 4ta entrega
+#define MI_NODE_ID            "GH-001"
+#define MI_NODE_NAME          "Invernadero 1"
+#define FIRMWARE_VERSION      "v4.0-esp8266-direct"
+
+// 1 = Envia cifrado AES-256-CBC directo a AWS (recomendado, visible en /encryption)
+// 0 = Envia JSON plano con x-gateway-key (solo debug)
+#define USAR_CIFRADO_AWS      1
+
+// 0 = Voltaje nominal 3.30 V (seguro si tienes algo conectado a A0)
+// 1 = Leer Vcc interno con ADC_MODE(ADC_VCC) (solo si el pin A0 esta 100% libre)
+#define USAR_ADC_VCC          0

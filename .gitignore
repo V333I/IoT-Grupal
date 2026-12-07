@@ -16,6 +16,7 @@ build_output/
 !.env.example
 keys/
 arduino_local_keys/
+config_wifi.h
 *.pem
 *.key
 *.crt
